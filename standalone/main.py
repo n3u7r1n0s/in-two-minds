@@ -483,6 +483,7 @@ if __name__ == "__main__":
 
     # Map modelsize threshold to vae_dim (for MLP-based models)
     size_mapping = {
+        0: 100,
         1: 140,   # ~250k
         2: 250,   # ~500k
         3: 360,   # ~750k
