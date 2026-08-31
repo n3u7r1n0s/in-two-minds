@@ -106,19 +106,6 @@ python main.py \
 
 ---
 
-## Citation
-
-If you find this work useful in your research, please cite our paper:
-
-```bibtex
-@article{smith2026twominds,
-  title   = {In Two Minds About Continual Learning: Exploring Hemispheric Redundancy and Specialisation in Neural Models},
-  author  = {Smith, Benjamin and Kowadlo, Gideon and Kuhlmann, Levin},
-  journal = {Neurocomputing},
-  year    = {2026}
-}
-```
-
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
