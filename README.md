@@ -1,6 +1,6 @@
-# Bilateral Continual Learning with Active Gating (4MAS)
+# In Two Minds About Continual Learning (4MAS)
 
-This repository contains the official implementation of **4MAS (4-Module Awake/Sleep)**, a bilateral continual learning model inspired by the dual-hemisphere structure and sleep-phase memory consolidation of the mammalian brain. 
+This repository contains the official implementation of **4MAS (4-Module Awake/Sleep)**, a bilateral continual learning model inspired by the dual-hemisphere structure and sleep-phase memory consolidation of the mammalian brain.
 
 4MAS coordinates a functional division of labour between two mildly asymmetric autoassociative neural network hemispheres (left/right long-term memory) coupled with local rehearsal buffers (short-term memory). The model alternates between an **awake phase** for learning new tasks and a **sleep phase** (consisting of slow-wave sleep and rapid eye movement sleep) for consolidating representations and preventing representational drift.
 
@@ -10,8 +10,8 @@ This repository contains the official implementation of **4MAS (4-Module Awake/S
 
 The repository is organised into two distinct implementations:
 
-*   **`standalone/`**: A self-contained implementation runnable directly with standard PyTorch. Ideal for inspection of the core dual-hemisphere awake/sleep loop, quick prototyping, and debugging.
-*   **`mammoth_plugin/`**: An integration plugin designed to run within the **MAMMOTH** continual learning framework, allowing direct comparison against standard baselines (such as EWC, SI, LwF, GR, and B-IR) under identical benchmarking pipelines.
+* **`standalone/`**: A self-contained implementation runnable directly with standard PyTorch. Ideal for inspection of the core dual-hemisphere awake/sleep loop, quick prototyping, and debugging.
+* **`mammoth_plugin/`**: An integration plugin designed to run within the **MAMMOTH** continual learning framework, allowing direct comparison against standard baselines (such as EWC, SI, LwF, GR, and B-IR) under identical benchmarking pipelines.
 
 ---
 
@@ -25,7 +25,15 @@ Install the required dependencies using `pip`:
 pip install -r standalone/requirements.txt
 ```
 
-### Execution
+### Running Unit Tests
+
+Run the full automated test suite using `pytest`:
+
+```bash
+pytest
+```
+
+### Execution Examples
 
 #### 1. Split-MNIST
 To run the model on Split-MNIST with default parameters:
@@ -95,3 +103,22 @@ python main.py \
     --buffer_size 2000 \
     --model_config default
 ```
+
+---
+
+## Citation
+
+If you find this work useful in your research, please cite our paper:
+
+```bibtex
+@article{smith2026twominds,
+  title   = {In Two Minds About Continual Learning: Exploring Hemispheric Redundancy and Specialisation in Neural Models},
+  author  = {Smith, Benjamin and Kowadlo, Gideon and Kuhlmann, Levin},
+  journal = {Neurocomputing},
+  year    = {2026}
+}
+```
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

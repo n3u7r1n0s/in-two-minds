@@ -18,63 +18,8 @@ import torch.nn.functional as F
 import torchvision.models as models
 import os
 import math
-
-
-def init_si(self):
-    self.si_c = getattr(self.hp, 'si_c', 0.0)
-    self.si_xi = getattr(self.hp, 'si_xi', 0.1)
-    if self.si_c > 0.0:
-        if not hasattr(self, 'si_checkpoint'):
-            self.si_checkpoint = {}
-            self.si_big_omega = {}
-            self.si_small_omega = {}
-            # Exclude decoder/reconstruction (generative) parameters from SI tracking
-            class_keys = ["encoder_", "classifier_", "film", "class_embed", "output_head"]
-            has_class_params = any(
-                any(x in name for x in class_keys)
-                for name, _ in self.v.named_parameters()
-            )
-            for name, param in self.v.named_parameters():
-                if param.requires_grad:
-                    is_classification = any(x in name for x in class_keys) if has_class_params else True
-                    if is_classification:
-                        self.si_checkpoint[name] = param.data.clone().detach()
-                        self.si_big_omega[name] = torch.zeros_like(param)
-                        self.si_small_omega[name] = torch.zeros_like(param)
-
-def end_task_si(self):
-    if not hasattr(self, 'si_checkpoint') or self.si_c <= 0.0:
-        return
-    for name, param in self.v.named_parameters():
-        if param.requires_grad and name in self.si_checkpoint:
-            diff = (param.data - self.si_checkpoint[name])
-            self.si_big_omega[name] += torch.clamp(self.si_small_omega[name], min=0.0) / (diff ** 2 + self.si_xi)
-            self.si_small_omega[name].zero_()
-            self.si_checkpoint[name] = param.data.clone().detach()
-
-def si_backward_and_step(self, loss, optimizer, pre_params, clip_norm=None, resnet_optimizer=None):
-    loss.backward()
-    task_grads = {}
-    if hasattr(self, 'si_checkpoint') and self.si_c > 0.0:
-        for name, param in self.v.named_parameters():
-            if param.requires_grad and param.grad is not None and name in self.si_checkpoint:
-                task_grads[name] = param.grad.data.clone().detach()
-        penalty = 0.0
-        for name, param in self.v.named_parameters():
-            if param.requires_grad and name in self.si_checkpoint:
-                penalty += (self.si_big_omega[name] * ((param - self.si_checkpoint[name]) ** 2)).sum()
-        if isinstance(penalty, torch.Tensor) and penalty.item() > 0:
-            (self.si_c * penalty).backward()
-    if clip_norm is not None:
-        torch.nn.utils.clip_grad_norm_(self.v.parameters(), max_norm=clip_norm)
-    if resnet_optimizer is not None:
-        resnet_optimizer.step()
-    optimizer.step()
-    if hasattr(self, 'si_checkpoint') and self.si_c > 0.0:
-        for name, param in self.v.named_parameters():
-            if param.requires_grad and name in task_grads:
-                delta = pre_params[name] - param.data.clone().detach()
-                self.si_small_omega[name] += task_grads[name] * delta
+import copy
+import random
 
 
 def select_diverse_samples(self, dataloaders, n_samples_per_class, max_gen_rounds=20):
@@ -280,6 +225,9 @@ def remove_2_classes(samples, labels, class_labels, classes_to_remove):
     Returns:
         Filtered samples and labels.
     """
+    device = samples.device
+    class_labels = class_labels.to(device)
+    labels = labels.to(device)
     if len(classes_to_remove) == 2:
         mask = (class_labels != classes_to_remove[0]) & (class_labels != classes_to_remove[1])
     else:
@@ -947,6 +895,96 @@ def find_weak_balanced(self, sources, num_results=6000, quiet=False, mid_conf_ce
             samples_ingested += imgs.size(0)
             if samples_ingested>=self.hp.faux_size: break
 
+    # ── ENFORCE STRICT CLASS BALANCE ──
+    trained_classes = self.trained_classes if (hasattr(self, 'trained_classes') and self.trained_classes) else list(range(num_class))
+    num_class_reps = len(trained_classes)
+    results_per_class = (num_results // num_class_reps) * diversity_oversampling
+    target_quota = results_per_class
+    
+    # Establish a threshold dynamically for "high confidence"
+    # Negative cross entropy values closer to 0 are higher confidence.
+    min_conf_threshold = -0.7
+    
+    # ── GLOBAL GENERATIVE REPLAY HARVESTING ──
+    # Generate globally until all classes have enough samples or we hit max global rounds.
+    # This is much faster than class-by-class sequential generation.
+    gen_round = 0
+    max_global_rounds = 1500
+    while any(len(c_correct[c]) < target_quota for c in trained_classes) and gen_round < max_global_rounds:
+        gen_round += 1
+        current_threshold = min_conf_threshold - (gen_round / max_global_rounds) * 2.0
+        
+        try:
+            gen_imgs, gen_labels = next(iter(self))
+        except Exception:
+            break
+        
+        with torch.no_grad():
+            gen_imgs = gen_imgs.to(self.device)
+            pred = classify(self, gen_imgs).cpu()
+            c_pred = pred.argmax(dim=1)
+            vae_conf = get_confidence(self, pred, dim=1)
+            
+            labels_one_hot = F.one_hot(c_pred, num_classes=self.hp.num_classes).float()
+            if pred.min() < 0 or pred.max() > 1:
+                vae_ce = F.binary_cross_entropy_with_logits(pred, labels_one_hot, reduction="none").mean(dim=1)
+            else:
+                vae_ce = F.binary_cross_entropy(pred, labels_one_hot, reduction="none").mean(dim=1)
+        
+        for sample_j in range(len(pred)):
+            c_id = c_pred[sample_j].item()
+            if c_id in trained_classes:
+                if len(c_correct[c_id]) < target_quota:
+                    if vae_conf[sample_j].item() >= current_threshold:
+                        c_correct[c_id].append({
+                            "confidence": vae_conf[sample_j].item(),
+                            "loss": vae_ce[sample_j].item(),
+                            "sample": gen_imgs[sample_j].cpu().clone(),
+                            "predicted": c_id,
+                            "class": c_id
+                        })
+                        
+    # ── FALLBACK TOP-UP FOR INDIVIDUAL CLASSES ──
+    for i in trained_classes:
+        # Fallback 1: Search sources for any real samples of class i
+        if len(c_correct[i]) < target_quota:
+            for source in sources:
+                if not isinstance(source, AEC):
+                    for imgs, labels in source:
+                        if len(labels.shape) > 1: labels = labels.argmax(dim=1)
+                        if imgs[0].numel() == 3072:
+                            with torch.no_grad():
+                                if self.hp.vae_struct in ["resnet_featuregen", "resnet50_featuregen", "class_informed_resnet"]:
+                                    imgs_feat = self.v.get_features(imgs.to(self.device)).cpu()
+                                elif self.hp.vae_struct == "dinov2_featuregen":
+                                    imgs_feat = get_dinov2_features(imgs, self.device).cpu()
+                                elif self.hp.vae_struct == "simclr_featuregen":
+                                    imgs_feat = get_simclr_features(imgs, self.device).cpu()
+                                else:
+                                    imgs_feat = imgs.cpu()
+                        else:
+                            imgs_feat = imgs.cpu()
+                            
+                        for img, label in zip(imgs_feat, labels):
+                            if label.item() == i:
+                                c_correct[i].append({
+                                    "confidence": 1.0,
+                                    "loss": 0.0,
+                                    "sample": img.clone(),
+                                    "predicted": i,
+                                    "class": i
+                                })
+                                if len(c_correct[i]) >= target_quota:
+                                    break
+                        if len(c_correct[i]) >= target_quota:
+                            break
+        
+        # Fallback 2: Duplicate existing samples if still short
+        if len(c_correct[i]) < target_quota and len(c_correct[i]) > 0:
+            existing = list(c_correct[i])
+            while len(c_correct[i]) < target_quota:
+                c_correct[i].append(copy.deepcopy(random.choice(existing)))
+
     num_class_reps = len([1 for i in c_correct if len(i)>0])
     results_per_class = (num_results//num_class_reps) * diversity_oversampling
 
@@ -970,8 +1008,19 @@ def find_weak_balanced(self, sources, num_results=6000, quiet=False, mid_conf_ce
         
         class_imgs, class_labels = [x["sample"][:self.hp.input_size] for x in c_correct[i][start:end]], [x["class"] for x in c_correct[i][start:end]]
         if len(class_imgs)>results_per_class//diversity_oversampling:
-            mu, logvar = self.v.encode(torch.stack(class_imgs).detach().to(self.device))
-            latent = self.v.reparameterize(mu, logvar)
+            class_imgs_tensor = torch.stack(class_imgs).detach()
+            mus, logvars = [], []
+            batch_size = 512
+            for start_idx in range(0, len(class_imgs_tensor), batch_size):
+                end_idx = min(start_idx + batch_size, len(class_imgs_tensor))
+                batch_imgs = class_imgs_tensor[start_idx:end_idx].to(self.device)
+                with torch.no_grad():
+                    mu, logvar = self.v.encode(batch_imgs)
+                mus.append(mu.cpu())
+                logvars.append(logvar.cpu())
+            mu = torch.cat(mus, dim=0)
+            logvar = torch.cat(logvars, dim=0)
+            latent = self.v.reparameterize(mu.to(self.device), logvar.to(self.device))
             class_indices = diverse_sampling(latent.detach(), results_per_class//diversity_oversampling).int().tolist()
             g = g + [class_imgs[x] for x in class_indices]
             gl = gl + [class_labels[x] for x in class_indices]
@@ -997,20 +1046,30 @@ def find_weak_balanced(self, sources, num_results=6000, quiet=False, mid_conf_ce
         h = h + [x["sample"][:self.hp.input_size] for x in c_all[i][start:end]]
         hl = hl + [x["class"] for x in c_all[i][start:end]]
 
-    hcc = torch.stack(a).detach().to(self.device)
+    hcc = torch.stack(a).detach()
 
     if len(hcc)>num_results:
-        mu, logvar = self.v.encode(hcc)
-        latent = self.v.reparameterize(mu, logvar)
-        hcci = diverse_sampling(latent.detach(), num_results)
+        mus, logvars = [], []
+        batch_size = 512
+        for start_idx in range(0, len(hcc), batch_size):
+            end_idx = min(start_idx + batch_size, len(hcc))
+            batch_hcc = hcc[start_idx:end_idx].to(self.device)
+            with torch.no_grad():
+                mu, logvar = self.v.encode(batch_hcc)
+            mus.append(mu.cpu())
+            logvars.append(logvar.cpu())
+        mu = torch.cat(mus, dim=0)
+        logvar = torch.cat(logvars, dim=0)
+        latent = self.v.reparameterize(mu.to(self.device), logvar.to(self.device))
+        hcci = diverse_sampling(latent.detach(), num_results).cpu()
     else:
         hcci = list(range(len(hcc))) #list(range(num_results))
-    ds_highconf_correct = TensorDataset(hcc[hcci], torch.tensor(al).to(self.device)[hcci])
+    ds_highconf_correct = TensorDataset(hcc[hcci], torch.tensor(al)[hcci])
 
-    mcc = torch.stack(g).detach().to(self.device)
+    mcc = torch.stack(g).detach()
     
     mcci = list(range(min(len(mcc),num_results)))
-    ds_midconf_correct = TensorDataset(mcc[mcci], torch.tensor(gl).to(self.device)[mcci])
+    ds_midconf_correct = TensorDataset(mcc[mcci], torch.tensor(gl)[mcci])
 
     ds_lowconf_correct = TensorDataset(torch.stack(b).detach(), torch.tensor(bl))
 
@@ -1179,7 +1238,6 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
     if is_sleep_active and hasattr(self, 'freeze_classifier'):
         self.freeze_classifier()
 
-    init_si(self)
     print(ts(), f"Starting training for {self.name}. Epochs: {self.hp.epochs}. Samples per epoch: {self.hp.faux_size}")
     for epoch in range(self.hp.epochs):
         samples_ingested, siamese_losses, gen_losses, disc_losses, vae_losses, c_losses, correct_preds = 0, 0, 0, 0, 0, 0, 0
@@ -1201,12 +1259,6 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                 # convert one hot into raw input classes
                 if len(labels.shape) == 1: labels = F.one_hot(labels, num_classes=self.hp.num_classes).to(self.device).float()
                 
-                pre_params = {}
-                if hasattr(self, 'si_checkpoint') and self.si_c > 0.0:
-                    for name, param in self.v.named_parameters():
-                        if param.requires_grad and name in self.si_checkpoint:
-                            pre_params[name] = param.data.clone().detach()
-                
 
                 
                 # Feature extraction for CIFAR-100 if model expects features
@@ -1218,7 +1270,7 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                 elif self.hp.vae_struct == "resnet_featuregen" and imgs[0].numel() == 3072:
                     if len(imgs.shape) == 2:
                         imgs = imgs.view(-1, 3, 32, 32)
-                    if task_num > 1:
+                    if task_num > 1 or (hasattr(self.v, 'encoder_conv1') and not next(self.v.encoder_conv1.parameters()).requires_grad):
                         # After Task 1, encoder stem is frozen; extract features now to match input_size
                         with torch.no_grad():
                             imgs = self.v.get_features(imgs.to(self.device))
@@ -1270,7 +1322,7 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                         elif not isinstance(source, AEC) and self.hp.vae_struct == "resnet_featuregen" and src_imgs[0].numel() == 3072:
                             if len(src_imgs.shape) == 2:
                                 src_imgs = src_imgs.view(-1, 3, 32, 32)
-                            if task_num > 1:
+                            if task_num > 1 or (hasattr(self.v, 'encoder_conv1') and not next(self.v.encoder_conv1.parameters()).requires_grad):
                                 with torch.no_grad():
                                     src_imgs = self.v.get_features(src_imgs.to(self.device))
                         elif not isinstance(source, AEC) and self.hp.vae_struct in ["resnet50_featuregen", "class_informed_resnet"] and src_imgs[0].numel() == 3072:
@@ -1421,7 +1473,11 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                         # Unified classification path: logits are part of recon_batch
                         stem_logits = recon_batch[:, self.hp.input_size:]
                         
-                        si_backward_and_step(self, vae_loss, self.ov, pre_params, clip_norm=1.0, resnet_optimizer=self.ov_resnet if hasattr(self, 'ov_resnet') else None)
+                        vae_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(self.v.parameters(), max_norm=1.0)
+                        if hasattr(self, 'ov_resnet') and self.ov_resnet is not None:
+                            self.ov_resnet.step()
+                        self.ov.step()
                         vae_losses += vae_loss.item()
                         self.v.eval()
                         gen_imgs = recon_batch.detach()
@@ -1434,7 +1490,8 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                         sigma = torch.exp(torch.rand(x0.shape[0], device=self.device) * (math.log(self.v.sigma_max) - math.log(self.v.sigma_min)) + math.log(self.v.sigma_min))
                         
                         loss = self.v.p_losses(x0, labels_one_hot, sigma, log_normal=use_log_normal)
-                        si_backward_and_step(self, loss, self.ov, pre_params)
+                        loss.backward()
+                        self.ov.step()
                         
                         vae_losses += loss.item()
                         gen_losses += loss.item() # For consistency, MSE is the generator loss
@@ -1453,7 +1510,9 @@ def train(self, sources, coordinator, testset, loss_mx=(1, 0, 0.01, 1, 0.01), sh
                     else:
                         recon_batch, mu, logvar = self.v(input_imgs)
                         vae_loss = self.vae_loss_function(recon_batch, torch.cat([imgs.view(-1, self.hp.input_size), labels_one_hot],  dim=1), mu, logvar, epoch, labels_one_hot)
-                        si_backward_and_step(self, vae_loss, self.ov, pre_params, clip_norm=5.0)
+                        vae_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(self.v.parameters(), max_norm=5.0)
+                        self.ov.step()
                         vae_losses += vae_loss.item()
                         self.v.eval()
                         gen_imgs = recon_batch.detach()
@@ -1797,8 +1856,10 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
         bias_r="new", bias_l="old", dominant_hemi="auto", vae_dim=1024, sector_loss_lambda=8, diversity_oversampling=5, conf_formula="ce", 
         stm_sources_left=[1,1,1,1], stm_sources_right=[1,1,1,1], vae_layers=1, split_mode="none", mask_left="none", 
         mask_right="none", sws_epochs=2, rem_epochs=1, sleep_cycles=0, latent_dim=16, lr_sleep=0.001, dataset_name="unknown", num_classes=10, vae_struct="mlp", static_epochs=False, resume=False, max_epochs=0, results_path="./results", checkpoint_path="./checkpoints", resnet_path=None, joint_training="none", pretrained=False, modelsize=1, feature_layer=2, pretrain_tasks=1, cfg_scale=1.5, sample_steps=1, use_log_normal=True,
-        freeze_classifier_sleep=False, feature_noise_std=0.0, no_checkpoints=False, si_c=0.0, si_xi=0.1, si_c_left=None, si_c_right=None,
-        classifier_hidden=1024, classifier_blocks=4):
+        freeze_classifier_sleep=False, feature_noise_std=0.0, no_checkpoints=False,
+        classifier_hidden=1024, classifier_blocks=4, classifier_hidden_left=None, classifier_hidden_right=None,
+        classifier_blocks_left=None, classifier_blocks_right=None, epochs_left=None, epochs_right=None,
+        max_epochs_left=None, max_epochs_right=None, pretrain_dataset="none", decorrelation_lambda=0.0, free_bits=2.0, max_beta=20.0, beta_gamma=0.95):
     """
     Execute a full Class-IL trial with two hemispheres.
     
@@ -1823,8 +1884,6 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
     """
     
     accuracy_path = os.path.join(results_path, "accuracy.csv")
-    si_c_left_val = si_c if si_c_left is None else si_c_left
-    si_c_right_val = si_c if si_c_right is None else si_c_right
     use_diffusion = (vae_struct == "diffusion")
     use_latent_diffusion = (vae_struct == "latent_diffusion")
     use_integrated_diffusion = (vae_struct == "integrated_diffusion")
@@ -1949,7 +2008,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
         "input_size", "loss_type", "use_sigmoid",
         "dataset_name", "joint_training", "resnet_path", "feature_layer", "pretrain_tasks",
         "cfg_scale", "sample_steps", "use_log_normal", "freeze_classifier_sleep", "feature_noise_std",
-        "si_c", "si_xi", "si_c_left", "si_c_right"
+        "free_bits", "max_beta", "beta_gamma"
     ]
     
     # Capture hyperparameter values (using locals)
@@ -1973,7 +2032,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
         "feature_layer": featuregen_layer, "pretrain_tasks": pretrain_tasks,
         "cfg_scale": cfg_scale, "sample_steps": sample_steps, "use_log_normal": use_log_normal,
         "freeze_classifier_sleep": freeze_classifier_sleep, "feature_noise_std": feature_noise_std,
-        "si_c": si_c, "si_xi": si_xi, "si_c_left": si_c_left_val, "si_c_right": si_c_right_val
+        "free_bits": free_bits, "max_beta": max_beta, "beta_gamma": beta_gamma
     }
 
     def log_accuracy(task_label, results):
@@ -2033,23 +2092,28 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
             writer.writerow(row)
 
     # Determine loss type
-    # Determine loss type
     loss_type = "mse" if dataset_name in ["cifar100_raw", "cifar100", "split_cifar100"] else "bce"
     use_sigmoid = False if dataset_name in ["cifar100_raw", "cifar100", "split_cifar100"] else True
     
     # create memories
-    hp_rmem = HyperParams(latent_dim=latent_dim, input_size=input_size, output_size=input_size+num_classes, num_classes=num_classes, embed_dim=0, epochs=epochs, faux_size=epoch_length, 
+    hp_rmem = HyperParams(latent_dim=latent_dim, input_size=input_size, output_size=input_size+num_classes, num_classes=num_classes, embed_dim=0, 
+                          epochs=epochs_right if epochs_right is not None else epochs, faux_size=epoch_length, 
                           vae_dim=vae_dim, lr=lr_awake, sector_loss_lambda=sector_loss_lambda, vae_layers=vae_layers, mask=mask_right, 
                           conf_formula=conf_formula, bias=bias_r, new_old_weight_start=new_old_weight_start, new_old_weight_end=new_old_weight_end,
                           vae_struct=vae_struct if 'vae_struct' in locals() else "mlp", loss_type=loss_type, modelsize=modelsize, feature_layer=featuregen_layer,
-                          freeze_classifier_sleep=freeze_classifier_sleep, feature_noise_std=feature_noise_std, si_c=si_c_right_val, si_xi=si_xi,
-                          classifier_hidden=classifier_hidden, classifier_blocks=classifier_blocks)
-    hp_lmem = HyperParams(latent_dim=latent_dim, input_size=input_size, output_size=input_size+num_classes, num_classes=num_classes, embed_dim=0, epochs=epochs, faux_size=epoch_length, 
+                          freeze_classifier_sleep=freeze_classifier_sleep, feature_noise_std=feature_noise_std,
+                          classifier_hidden=classifier_hidden_right if classifier_hidden_right is not None else classifier_hidden, 
+                          classifier_blocks=classifier_blocks_right if classifier_blocks_right is not None else classifier_blocks,
+                          decorrelation_lambda=decorrelation_lambda, free_bits=free_bits, max_beta=max_beta, beta_gamma=beta_gamma)
+    hp_lmem = HyperParams(latent_dim=latent_dim, input_size=input_size, output_size=input_size+num_classes, num_classes=num_classes, embed_dim=0, 
+                          epochs=epochs_left if epochs_left is not None else epochs, faux_size=epoch_length, 
                           vae_dim=vae_dim, lr=lr_awake, sector_loss_lambda=sector_loss_lambda, vae_layers=vae_layers, mask=mask_left, 
                           conf_formula=conf_formula, bias=bias_l, new_old_weight_start=new_old_weight_start, new_old_weight_end=new_old_weight_end,
                           vae_struct=vae_struct if 'vae_struct' in locals() else "mlp", loss_type=loss_type, modelsize=modelsize, feature_layer=featuregen_layer,
-                          freeze_classifier_sleep=freeze_classifier_sleep, feature_noise_std=feature_noise_std, si_c=si_c_left_val, si_xi=si_xi,
-                          classifier_hidden=classifier_hidden, classifier_blocks=classifier_blocks)
+                          freeze_classifier_sleep=freeze_classifier_sleep, feature_noise_std=feature_noise_std,
+                          classifier_hidden=classifier_hidden_left if classifier_hidden_left is not None else classifier_hidden, 
+                          classifier_blocks=classifier_blocks_left if classifier_blocks_left is not None else classifier_blocks,
+                          decorrelation_lambda=decorrelation_lambda, free_bits=free_bits, max_beta=max_beta, beta_gamma=beta_gamma)
 
     hp_rmem.pretrain_tasks = pretrain_tasks
     hp_rmem.cfg_scale = cfg_scale
@@ -2215,6 +2279,8 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
 
     # Track current task count for progress reporting and scheduling
     task_num = completed_tasks
+    taskid = ""
+    class_set = []
     ref_imgs = None
 
     # task 1 (or tasks 1..N): pre-train
@@ -2260,6 +2326,25 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                         x = self.pool(x).flatten(1)
                         return self.fc(x)
 
+                if pretrain_dataset == "cifar10":
+                    import torchvision
+                    import torchvision.transforms as transforms
+                    print(ts(), "Loading CIFAR-10 for stem pre-training...")
+                    transform_train = transforms.Compose([
+                        transforms.RandomCrop(32, padding=4),
+                        transforms.RandomHorizontalFlip(),
+                        transforms.ToTensor(),
+                        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
+                    ])
+                    trainset_c10 = torchvision.datasets.CIFAR10(
+                        root='./data', train=True, download=True, transform=transform_train)
+                    combined_loader = DataLoader(
+                        trainset_c10, batch_size=64, shuffle=True, num_workers=4, pin_memory=True)
+                    pretrain_class_set = list(range(10))
+                else:
+                    combined_train_ds = ConcatDataset([dl.dataset for dl in pretrain_loaders_list])
+                    combined_loader = DataLoader(combined_train_ds, batch_size=pretrain_loaders_list[0].batch_size, shuffle=True, num_workers=4, pin_memory=True)
+
                 fc_in = 2048 if (use_resnet50_featuregen or use_class_informed_resnet) else left_hemi.v._ch4
                 pretrain_net = StemPretrainer(left_hemi.v, fc_in, len(pretrain_class_set))
                 pretrain_net.to(device)
@@ -2267,8 +2352,6 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                 optimizer_pre = optim.Adam(pretrain_net.parameters(), lr=lr_awake)
                 criterion_pre = nn.CrossEntropyLoss()
                 class_to_idx = {c: i for i, c in enumerate(pretrain_class_set)}
-                combined_train_ds = ConcatDataset([dl.dataset for dl in pretrain_loaders_list])
-                combined_loader = DataLoader(combined_train_ds, batch_size=pretrain_loaders_list[0].batch_size, shuffle=True)
                 
                 pre_epochs = epochs * len(pretrain_class_set) if not static_epochs else epochs
                 if max_epochs > 0 and pre_epochs > max_epochs: pre_epochs = max_epochs
@@ -2291,7 +2374,10 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                     if (epoch + 1) % 5 == 0 or epoch == 0:
                         print(ts(), f"  Pretrain Epoch {epoch+1}/{pre_epochs} | Loss: {total_loss/len(combined_loader):.4f} | Acc: {100.*correct/total:.2f}%")
 
-                right_hemi.v.load_state_dict(left_hemi.v.state_dict())
+                # Copy state dict except for classifier keys if they are asymmetric
+                left_state = left_hemi.v.state_dict()
+                filtered_state = {k: v for k, v in left_state.items() if not k.startswith("classifier")}
+                right_hemi.v.load_state_dict(filtered_state, strict=False)
                 left_hemi.v.freeze_early_layers() if hasattr(left_hemi.v, 'freeze_early_layers') else None
                 right_hemi.v.freeze_early_layers() if hasattr(right_hemi.v, 'freeze_early_layers') else None
                 left_hemi.ov = optim.Adam(filter(lambda p: p.requires_grad, left_hemi.v.parameters()), lr=lr_awake, betas=(hp_lmem.b1, hp_lmem.b2))
@@ -2301,154 +2387,153 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                 print(ts(), f"[{vae_struct}] Pre-training complete and layers frozen.")
                 save_checkpoint(0, phase="pretrain_resnet")
 
-        taskid = pretrain_task_label
-        class_set = pretrain_class_set
-        task_num = pretrain_tasks
-        
-        combined_train_ds = ConcatDataset([dl.dataset for dl in pretrain_loaders_list])
-        combined_loader = DataLoader(combined_train_ds, batch_size=pretrain_loaders_list[0].batch_size, shuffle=True)
-        left_hemi.trainer, right_hemi.trainer = [combined_loader], [combined_loader]
-        combined_test_ds = ConcatDataset([dl.dataset for dl in pretrain_test_loaders_list])
-        combined_test_loader = DataLoader(combined_test_ds, batch_size=pretrain_test_loaders_list[0].batch_size, shuffle=False)
-        testset_tuple = (combined_test_loader, [])
-
-        if phase in [None, "pretrain_resnet"]:
-            train(right_hemi, right_hemi.trainer, None, testset_tuple, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=right_hemi.gen_temp, 
-                  over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale,
-                  sample_dir=os.path.join(results_path, f'diffusion_samples/{vae_struct}_{right_hemi.hp.input_size}_{latent_dim}z_{class_prototype}stm'), task_num=task_num)
-            right_hemi.stm = find_weak_balanced(right_hemi, [right_hemi.trainer[0]], num_results=class_prototype, quiet=be_quiet, mid_conf_centroid=right_hemi.conf_centroid, 
-                                                diversity_oversampling=diversity_oversampling)    
-            save_checkpoint(0, phase="pretrain_awake_right")
-
-        if phase in [None, "pretrain_resnet", "pretrain_awake_right"]:
-            torch.cuda.empty_cache()
-            gc.collect()
-            left_newtask = combined_loader
-            train(left_hemi, left_hemi.trainer, None, testset_tuple, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, 
-                  over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale,
-                  sample_dir=os.path.join(results_path, f'diffusion_samples/{vae_struct}_{left_hemi.hp.input_size}_{latent_dim}z_{class_prototype}stm'), task_num=task_num)
-            left_hemi.stm = find_weak_balanced(left_hemi, [left_newtask], num_results=class_prototype, quiet=be_quiet, mid_conf_centroid=left_hemi.conf_centroid, 
-                                               diversity_oversampling=diversity_oversampling)    
-            save_checkpoint(0, phase="pretrain_awake_left")
-
-        # report results
-        joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
-        joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
-        joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
-        joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
-        joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
-        joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
-        joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
-        joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
-        right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
-        left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
-        print(ts(), "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
-        log_accuracy(taskid + "_presleep", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
-
-        # sleep mode
-        if sleep_cycles>0:
-            dominant, submissive = right_hemi, left_hemi
-            for param_group in right_hemi.ov.param_groups: param_group['lr'] = lr_sleep
-            for param_group in left_hemi.ov.param_groups: param_group['lr'] = lr_sleep
+        if pretrain_dataset == "none":
+            taskid = pretrain_task_label
+            class_set = pretrain_class_set
+            task_num = pretrain_tasks
             
-            for cycle in range(sleep_cycles):
-                if sws_epochs>0:
-                    if phase in [None, "pretrain_resnet", "pretrain_awake_right", "pretrain_awake_left"] or (phase=="pretrain_rem" and sleep_cycle < cycle) or (phase=="pretrain_sws" and sleep_cycle < cycle):
-                        # ... SWS logic ...
-                        if isinstance(dominant, DiffusionAEC): dominant_copy = type(dominant)(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]")
-                        else: dominant_copy = AEC(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]", pretrained=pretrained)
-                        dominant_copy.trained_classes = dominant.trained_classes
-                        dominant_copy.v.load_state_dict(dominant.v.state_dict())
-                        dominant.hp.epochs=sws_epochs
-                        dominant.hp.faux_size = len(dominant.stm["mid_conf_correct"])
-                        train(dominant, [dominant.stm["mid_conf_correct"], dominant_copy], None, None, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, 
-                              generator_temperature=gen_temp_left, over_sampling=over_sampling, source_weights=[.156, 1], augment_max_rotate=augment_max_rotate, 
-                              augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
+            combined_train_ds = ConcatDataset([dl.dataset for dl in pretrain_loaders_list])
+            combined_loader = DataLoader(combined_train_ds, batch_size=pretrain_loaders_list[0].batch_size, shuffle=True, num_workers=4, pin_memory=True)
+            left_hemi.trainer, right_hemi.trainer = [combined_loader], [combined_loader]
+            combined_test_ds = ConcatDataset([dl.dataset for dl in pretrain_test_loaders_list])
+            combined_test_loader = DataLoader(combined_test_ds, batch_size=pretrain_test_loaders_list[0].batch_size, shuffle=False, num_workers=4, pin_memory=True)
+            testset_tuple = (combined_test_loader, [])
 
-                        if isinstance(submissive, DiffusionAEC): submissive_copy = type(submissive)(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]")
-                        else: submissive_copy = AEC(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]", pretrained=pretrained)
-                        submissive_copy.trained_classes = submissive.trained_classes
-                        submissive_copy.v.load_state_dict(submissive.v.state_dict())
-                        submissive.hp.epochs=sws_epochs
-                        submissive.hp.faux_size = len(submissive.stm["mid_conf_correct"])
-                        train(submissive, [submissive.stm["mid_conf_correct"], submissive_copy], None, None, trained_classes=class_set, patience=patience, quiet=be_quiet, 
-                              fast=True, generator_temperature=gen_temp_left, over_sampling=over_sampling, source_weights=[.156, 1], augment_max_rotate=augment_max_rotate, 
-                              augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
-                        del submissive_copy
-                        del dominant_copy
+            if phase in [None, "pretrain_resnet"]:
+                train(right_hemi, right_hemi.trainer, None, testset_tuple, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=right_hemi.gen_temp, 
+                      over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale,
+                      sample_dir=os.path.join(results_path, f'diffusion_samples/{vae_struct}_{right_hemi.hp.input_size}_{latent_dim}z_{class_prototype}stm'), task_num=task_num)
+                right_hemi.stm = find_weak_balanced(right_hemi, [right_hemi.trainer[0]], num_results=class_prototype, quiet=be_quiet, mid_conf_centroid=right_hemi.conf_centroid, 
+                                                    diversity_oversampling=diversity_oversampling)    
+                save_checkpoint(0, phase="pretrain_awake_right")
 
-                        joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
-                        joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
-                        joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
-                        joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
-                        joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
-                        joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
-                        joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
-                        joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
-                        right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
-                        left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
-                        print(ts(), "(post SWS)", cycle, "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
-                        log_accuracy(taskid + "_sws", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
-                        
-                        save_checkpoint(0, phase="pretrain_sws", sleep_cycle=cycle)
+            if phase in [None, "pretrain_resnet", "pretrain_awake_right"]:
+                torch.cuda.empty_cache()
+                gc.collect()
+                left_newtask = combined_loader
+                train(left_hemi, left_hemi.trainer, None, testset_tuple, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, 
+                      over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale,
+                      sample_dir=os.path.join(results_path, f'diffusion_samples/{vae_struct}_{left_hemi.hp.input_size}_{latent_dim}z_{class_prototype}stm'), task_num=task_num)
+                left_hemi.stm = find_weak_balanced(left_hemi, [left_newtask], num_results=class_prototype, quiet=be_quiet, mid_conf_centroid=left_hemi.conf_centroid, 
+                                                   diversity_oversampling=diversity_oversampling)    
+                save_checkpoint(0, phase="pretrain_awake_left")
 
-                if rem_epochs>0:
-                    if phase in [None, "pretrain_resnet", "pretrain_awake_right", "pretrain_awake_left", "pretrain_sws"] or (phase=="pretrain_sws" and sleep_cycle == cycle) or (phase=="pretrain_rem" and sleep_cycle < cycle):
-                        # ... REM logic ...
-                        if isinstance(dominant, DiffusionAEC): dominant_copy = type(dominant)(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]")
-                        else: dominant_copy = AEC(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]", pretrained=pretrained)
-                        dominant_copy.trained_classes = dominant.trained_classes
-                        dominant_copy.v.load_state_dict(dominant.v.state_dict())
-                        dominant.hp.epochs = rem_epochs
-                        if isinstance(submissive, DiffusionAEC): submissive_copy = type(submissive)(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]")
-                        else: submissive_copy = AEC(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]", pretrained=pretrained)
-                        submissive_copy.trained_classes = submissive.trained_classes
-                        submissive_copy.v.load_state_dict(submissive.v.state_dict())
-                        submissive.hp.epochs = rem_epochs
+            # report results
+            joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
+            joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
+            joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
+            joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
+            joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
+            joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
+            joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
+            joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
+            right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
+            left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
+            print(ts(), "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
+            log_accuracy(taskid + "_presleep", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
 
-                        if dominant.source_weights[2] > 0 or dominant.source_weights[3] > 0:
-                            train(dominant, [dominant_copy, submissive_copy, submissive.stm["mid_conf_correct"]], None, None, source_weights=[1, 1, 0.156], 
-                                  trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, 
-                                  augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
-                        else:
-                            train(dominant, [dominant_copy, submissive_copy], None, None, source_weights=[1, 1, 0.156], trained_classes=class_set, patience=patience, 
-                                  quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, 
+            # sleep mode
+            if sleep_cycles>0:
+                dominant, submissive = right_hemi, left_hemi
+                for param_group in right_hemi.ov.param_groups: param_group['lr'] = lr_sleep
+                for param_group in left_hemi.ov.param_groups: param_group['lr'] = lr_sleep
+                
+                for cycle in range(sleep_cycles):
+                    if sws_epochs>0:
+                        if phase in [None, "pretrain_resnet", "pretrain_awake_right", "pretrain_awake_left"] or (phase=="pretrain_rem" and sleep_cycle < cycle) or (phase=="pretrain_sws" and sleep_cycle < cycle):
+                            # ... SWS logic ...
+                            if isinstance(dominant, DiffusionAEC): dominant_copy = type(dominant)(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]")
+                            else: dominant_copy = AEC(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]", pretrained=pretrained)
+                            dominant_copy.trained_classes = dominant.trained_classes
+                            dominant_copy.v.load_state_dict(dominant.v.state_dict())
+                            dominant.hp.epochs=sws_epochs
+                            dominant.hp.faux_size = len(dominant.stm["mid_conf_correct"])
+                            train(dominant, [dominant.stm["mid_conf_correct"], dominant_copy], None, None, trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, 
+                                  generator_temperature=gen_temp_left, over_sampling=over_sampling, source_weights=[.156, 1], augment_max_rotate=augment_max_rotate, 
                                   augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
 
-                        if submissive.source_weights[2] > 0 or submissive.source_weights[3] > 0:
-                            train(submissive, [submissive_copy, dominant_copy, dominant.stm["mid_conf_correct"]], None, None, source_weights=[1, 1, 0.156], 
-                                  trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, 
-                                  augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
-                        else:
-                            train(submissive, [submissive_copy, dominant_copy], None, None, source_weights=[1, 1, 0.156], trained_classes=class_set, patience=patience, 
-                                  quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, 
+                            if isinstance(submissive, DiffusionAEC): submissive_copy = type(submissive)(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]")
+                            else: submissive_copy = AEC(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]", pretrained=pretrained)
+                            submissive_copy.trained_classes = submissive.trained_classes
+                            submissive_copy.v.load_state_dict(submissive.v.state_dict())
+                            submissive.hp.epochs=sws_epochs
+                            submissive.hp.faux_size = len(submissive.stm["mid_conf_correct"])
+                            train(submissive, [submissive.stm["mid_conf_correct"], submissive_copy], None, None, trained_classes=class_set, patience=patience, quiet=be_quiet, 
+                                  fast=True, generator_temperature=gen_temp_left, over_sampling=over_sampling, source_weights=[.156, 1], augment_max_rotate=augment_max_rotate, 
                                   augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
-                        del submissive_copy
-                        del dominant_copy
+                            del submissive_copy
+                            del dominant_copy
 
-                        joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
-                        joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
-                        joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
-                        joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
-                        joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
-                        joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
-                        joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
-                        joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
-                        right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
-                        left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
-                        print(ts(), "(post REM)", cycle, "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
-                        log_accuracy(taskid + "_postsleep", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
+                            joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
+                            joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
+                            joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
+                            joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
+                            joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
+                            joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
+                            joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
+                            joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
+                            right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
+                            left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
+                            print(ts(), "(post SWS)", cycle, "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
+                            log_accuracy(taskid + "_sws", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
+                            
+                            save_checkpoint(0, phase="pretrain_sws", sleep_cycle=cycle)
 
-                        save_checkpoint(0, phase="pretrain_rem", sleep_cycle=cycle)
+                    if rem_epochs>0:
+                        if phase in [None, "pretrain_resnet", "pretrain_awake_right", "pretrain_awake_left", "pretrain_sws"] or (phase=="pretrain_sws" and sleep_cycle == cycle) or (phase=="pretrain_rem" and sleep_cycle < cycle):
+                            # ... REM logic ...
+                            if isinstance(dominant, DiffusionAEC): dominant_copy = type(dominant)(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]")
+                            else: dominant_copy = AEC(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]", pretrained=pretrained)
+                            dominant_copy.trained_classes = dominant.trained_classes
+                            dominant_copy.v.load_state_dict(dominant.v.state_dict())
+                            dominant.hp.epochs = rem_epochs
+                            if isinstance(submissive, DiffusionAEC): submissive_copy = type(submissive)(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]")
+                            else: submissive_copy = AEC(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]", pretrained=pretrained)
+                            submissive_copy.trained_classes = submissive.trained_classes
+                            submissive_copy.v.load_state_dict(submissive.v.state_dict())
+                            submissive.hp.epochs = rem_epochs
 
-            for param_group in right_hemi.ov.param_groups: param_group['lr'] = lr_awake
-            for param_group in left_hemi.ov.param_groups: param_group['lr'] = lr_awake
+                            if dominant.source_weights[2] > 0 or dominant.source_weights[3] > 0:
+                                train(dominant, [dominant_copy, submissive_copy, submissive.stm["mid_conf_correct"]], None, None, source_weights=[1, 1, 0.156], 
+                                      trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, 
+                                      augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
+                            else:
+                                train(dominant, [dominant_copy, submissive_copy], None, None, source_weights=[1, 1, 0.156], trained_classes=class_set, patience=patience, 
+                                      quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, 
+                                      augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
 
-        end_task_si(left_hemi)
-        end_task_si(right_hemi)
-        completed_tasks = pretrain_tasks
-        phase = None # Reset phase after completing pre-training
-        save_checkpoint(completed_tasks)
+                            if submissive.source_weights[2] > 0 or submissive.source_weights[3] > 0:
+                                train(submissive, [submissive_copy, dominant_copy, dominant.stm["mid_conf_correct"]], None, None, source_weights=[1, 1, 0.156], 
+                                      trained_classes=class_set, patience=patience, quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, 
+                                      augment_max_rotate=augment_max_rotate, augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
+                            else:
+                                train(submissive, [submissive_copy, dominant_copy], None, None, source_weights=[1, 1, 0.156], trained_classes=class_set, patience=patience, 
+                                      quiet=be_quiet, fast=True, generator_temperature=left_hemi.gen_temp, over_sampling=over_sampling, augment_max_rotate=augment_max_rotate, 
+                                      augment_min_scale=augment_min_scale, augment_max_scale=augment_max_scale, use_log_normal=use_log_normal, is_sleep=True)
+                            del submissive_copy
+                            del dominant_copy
+
+                            joint_accuracy01 = calc_accuracy([left_hemi, right_hemi], test_loaders["01"], mode="conf") if "01" in test_loaders else -1
+                            joint_accuracy23 = calc_accuracy([left_hemi, right_hemi], test_loaders["23"], mode="conf") if "23" in test_loaders else -1
+                            joint_accuracy45 = calc_accuracy([left_hemi, right_hemi], test_loaders["45"], mode="conf") if "45" in test_loaders else -1
+                            joint_accuracy67 = calc_accuracy([left_hemi, right_hemi], test_loaders["67"], mode="conf") if "67" in test_loaders else -1
+                            joint_accuracy89 = calc_accuracy([left_hemi, right_hemi], test_loaders["89"], mode="conf") if "89" in test_loaders else -1
+                            joint_accuracy = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="conf")
+                            joint_accuracy_sum = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="sum")
+                            joint_accuracy_mul = calc_accuracy([left_hemi, right_hemi], combined_test_loader, mode="mul")
+                            right_accuracy = calc_accuracy(right_hemi, combined_test_loader)
+                            left_accuracy = calc_accuracy(left_hemi, combined_test_loader)
+                            print(ts(), "(post REM)", cycle, "[TASK]", taskid, "TOTAL ACCURACY:", joint_accuracy, "---------------------------------", left_accuracy, right_accuracy, joint_accuracy_sum, joint_accuracy_mul)
+                            log_accuracy(taskid + "_postsleep", [joint_accuracy, joint_accuracy_sum, joint_accuracy_mul, right_accuracy, left_accuracy, joint_accuracy01, joint_accuracy23, joint_accuracy45, joint_accuracy67, joint_accuracy89])
+
+                            save_checkpoint(0, phase="pretrain_rem", sleep_cycle=cycle)
+
+                for param_group in right_hemi.ov.param_groups: param_group['lr'] = lr_awake
+                for param_group in left_hemi.ov.param_groups: param_group['lr'] = lr_awake
+
+            completed_tasks = pretrain_tasks
+            phase = None # Reset phase after completing pre-training
+            save_checkpoint(completed_tasks)
 
         # Capture reference latents for Feature Drift
         try:
@@ -2512,6 +2597,13 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                     trainable = [p for p in hemi.v.parameters() if p.requires_grad]
                     hemi.ov = torch.optim.Adam(trainable, lr=hemi.hp.lr, betas=(hemi.hp.b1, hemi.hp.b2))
             print(ts(), "[ResNetFeatureGen] Early encoder layers re-frozen after checkpoint resume.")
+    else:
+        # For completed_tasks == 0, initialize stm dictionaries to prevent KeyErrors on task index 0
+        v_size = left_hemi.hp.input_size
+        empty_dataset = TensorDataset(torch.empty(0, v_size), torch.empty(0, dtype=torch.long))
+        empty_loader = DataLoader(empty_dataset, batch_size=left_hemi.hp.batch_size, shuffle=False)
+        left_hemi.stm = {"mid_conf_correct": empty_loader}
+        right_hemi.stm = {"mid_conf_correct": empty_loader}
 
     # task 2+
     for task_idx, task in enumerate(tasks[completed_tasks:], start=completed_tasks):
@@ -2568,12 +2660,16 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
 
         right_newtask, left_newtask = train_loaders[newtask], train_loaders[newtask]
 
-        right_hemi.hp.epochs = epochs * len(class_set)
-        left_hemi.hp.epochs = epochs * len(class_set)
+        right_hemi.hp.epochs = (epochs_right if epochs_right is not None else epochs) * len(class_set)
+        left_hemi.hp.epochs = (epochs_left if epochs_left is not None else epochs) * len(class_set)
         
-        if max_epochs > 0:
-            if right_hemi.hp.epochs > max_epochs: right_hemi.hp.epochs = max_epochs
-            if left_hemi.hp.epochs > max_epochs: left_hemi.hp.epochs = max_epochs
+        max_epochs_r = max_epochs_right if max_epochs_right is not None else max_epochs
+        max_epochs_l = max_epochs_left if max_epochs_left is not None else max_epochs
+
+        if max_epochs_r is not None and max_epochs_r > 0:
+            if right_hemi.hp.epochs > max_epochs_r: right_hemi.hp.epochs = max_epochs_r
+        if max_epochs_l is not None and max_epochs_l > 0:
+            if left_hemi.hp.epochs > max_epochs_l: left_hemi.hp.epochs = max_epochs_l
         
         testset_tuple = (test_loaders[taskid], [test_loaders[tasks[i][0]] for i in range(task_idx)])
 
@@ -2590,7 +2686,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
             dominant, submissive = (right_hemi, left_hemi) if task_num % 2 == 0 else (left_hemi,right_hemi)
 
         # train dominant hemisphere first
-        last_dom_train = dominant.trainer[0]
+        last_dom_train = dominant.trainer[0] if (getattr(dominant, 'trainer', None) and len(dominant.trainer) > 0) else None
         if phase in [None, "zeroshot"]:
             if isinstance(dominant, DiffusionAEC):
                 dominant_copy = type(dominant)(device=device, hyperparams=hp_rmem, name="[right_hemi_copy]")
@@ -2605,7 +2701,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
             
             stm_sources = []
             if stm_sources_right[0] == 1: stm_sources.append(train_loaders[newtask])
-            if stm_sources_right[1] == 1: stm_sources.append(last_dom_train)
+            if last_dom_train is not None and stm_sources_right[1] == 1: stm_sources.append(last_dom_train)
             if stm_sources_right[2] == 1: stm_sources.append(dominant.stm["mid_conf_correct"])
             if stm_sources_right[3] == 1: stm_sources.append(submissive.stm["mid_conf_correct"])
             if stm_sources_right[4] == 1: stm_sources.append(submissive)
@@ -2614,7 +2710,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
             save_checkpoint(task_idx, phase="awake_dominant")
 
         # train submissive hemisphere next
-        last_sub_train = submissive.trainer[0]
+        last_sub_train = submissive.trainer[0] if (getattr(submissive, 'trainer', None) and len(submissive.trainer) > 0) else None
         if phase in [None, "zeroshot", "awake_dominant"]:
             if isinstance(submissive, DiffusionAEC):
                 submissive_copy = type(submissive)(device=device, hyperparams=hp_lmem, name="[left_hemi_copy]")
@@ -2629,7 +2725,7 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
             
             stm_sources = []
             if stm_sources_left[0] == 1: stm_sources.append(train_loaders[newtask])
-            if stm_sources_left[1] == 1: stm_sources.append(last_sub_train)
+            if last_sub_train is not None and stm_sources_left[1] == 1: stm_sources.append(last_sub_train)
             if stm_sources_left[2] == 1: stm_sources.append(submissive.stm["mid_conf_correct"])
             if stm_sources_left[3] == 1: stm_sources.append(dominant.stm["mid_conf_correct"])
             if stm_sources_left[4] == 1: stm_sources.append(dominant)
@@ -2770,8 +2866,6 @@ def run_trial(tasks, train_loaders, test_loaders, device, debug=True, be_quiet=F
                 left_hemi.v.train()
                 right_hemi.v.train()
                 
-        end_task_si(left_hemi)
-        end_task_si(right_hemi)
         completed_tasks = task_idx + 1
         phase = None # Reset phase after completing task
         save_checkpoint(completed_tasks)

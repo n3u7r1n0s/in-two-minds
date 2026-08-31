@@ -9,7 +9,6 @@ import torch.nn as nn
 import torch
 import torch.optim as optim
 import torch.nn.functional as F
-import matplotlib.pyplot as plt
 import torchvision.models as models
 from helper import ts
 
@@ -20,8 +19,8 @@ class HyperParams():
     def __init__(self, num_classes=10, latent_dim=2, embed_dim=1024, batch_size=128, epochs=200, lr=1e-4, lr_embed=1e-3, b1=0.5, b2=0.999, 
                  input_size=28*28, output_size=28*28, faux_size=60000, vae_dim=600, disc_dim=1024, c_dim=512, gen_dim=1024,
                  sector_loss_lambda=8, vae_layers=1, mask="none", conf_formula="ce", bias="none", new_old_weight_start=0.1, new_old_weight_end=1.0,
-                 loss_type="bce", vae_struct="mlp", modelsize=1, feature_layer=2, freeze_classifier_sleep=False, feature_noise_std=0.0, si_c=0.0, si_xi=0.1,
-                 classifier_hidden=1024, classifier_blocks=4):
+                 loss_type="bce", vae_struct="mlp", modelsize=1, feature_layer=2, freeze_classifier_sleep=False, feature_noise_std=0.0,
+                 classifier_hidden=1024, classifier_blocks=4, decorrelation_lambda=0.0, free_bits=2.0, max_beta=20.0, beta_gamma=0.95):
         """
         Initialize hyperparameters.
 
@@ -45,8 +44,6 @@ class HyperParams():
             conf_formula: Confidence calculation method ('ce', etc.)
             bias: Data weighting bias ('new', 'old', 'none')
             new_old_weight_start, new_old_weight_end: Range for progressive bias weighting
-            si_c: Synaptic Intelligence surrogate loss weight
-            si_xi: Synaptic Intelligence xi parameter
         """
         self.num_classes = num_classes
         self.latent_dim = latent_dim
@@ -77,10 +74,12 @@ class HyperParams():
         self.feature_layer = feature_layer
         self.freeze_classifier_sleep = freeze_classifier_sleep
         self.feature_noise_std = feature_noise_std
-        self.si_c = si_c
-        self.si_xi = si_xi
         self.classifier_hidden = classifier_hidden
         self.classifier_blocks = classifier_blocks
+        self.decorrelation_lambda = decorrelation_lambda
+        self.free_bits = free_bits
+        self.max_beta = max_beta
+        self.beta_gamma = beta_gamma
 
 
 # Vanilla variational auto-encoder model
@@ -1540,11 +1539,15 @@ class AEC():
         if self.DEBUG or True:
             print(f"[{self.name}] Unfrozen {unfrozen_count} classifier parameter tensors.")
 
-    def exponential_beta_schedule(self, epoch, max_beta=20.0, gamma=0.95):
+    def exponential_beta_schedule(self, epoch, max_beta=None, gamma=None):
         """Weighted scheduling for the KL term in VAE loss."""
+        if max_beta is None:
+            max_beta = getattr(self.hp, 'max_beta', 20.0)
+        if gamma is None:
+            gamma = getattr(self.hp, 'beta_gamma', 0.95)
         return max_beta * (1 - gamma ** epoch)
     
-    def free_bits_kl_loss(self, mu, logvar, free_bits=2.0):
+    def free_bits_kl_loss(self, mu, logvar, free_bits=None):
         """
         Compute KL divergence with free bits constraint
         
@@ -1553,6 +1556,8 @@ class AEC():
             logvar: log variance of posterior q(z|x) [batch_size, latent_dim]
             free_bits: minimum bits per latent dimension
         """
+        if free_bits is None:
+            free_bits = getattr(self.hp, 'free_bits', 2.0)
         # Standard KL divergence per dimension
         kl_per_dim = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
         
@@ -1584,7 +1589,19 @@ class AEC():
             recon_loss = F.binary_cross_entropy(recon_x, x, reduction='sum') / x.shape[0]
             
         KLD = self.free_bits_kl_loss(mu, logvar)
-        return recon_loss + KLD * self.exponential_beta_schedule(epoch)
+        total_loss = recon_loss + KLD * self.exponential_beta_schedule(epoch)
+        
+        decorr_lambda = getattr(self.hp, 'decorrelation_lambda', 0.0)
+        if decorr_lambda > 0.0 and mu.shape[0] > 1:
+            mu_mean = mu.mean(dim=0, keepdim=True)
+            mu_centered = mu - mu_mean
+            cov = (mu_centered.T @ mu_centered) / (mu.shape[0] - 1)
+            diag_mask = torch.eye(cov.shape[0], device=cov.device)
+            off_diag_cov = cov * (1.0 - diag_mask)
+            decorr_loss = off_diag_cov.pow(2).mean()
+            total_loss += decorr_loss * decorr_lambda
+            
+        return total_loss
     
     def __len__(self):
         return self.hp.faux_size
@@ -1806,6 +1823,66 @@ class AEC():
     
         return balanced_tensor, balanced_labels
 
+    def create_balanced_minibatch_with_replacement(self, tensors, labels, target_size=128):
+        """
+        Create a perfectly balanced minibatch by sampling with replacement where needed.
+        Ensures that every class has exactly target_size // n_classes samples.
+        """
+        if isinstance(tensors, list):
+            all_tensors = torch.cat(tensors, dim=0)
+            all_labels = torch.cat(labels, dim=0)
+        else:
+            all_tensors = tensors
+            all_labels = labels
+            
+        c_pred = all_labels.argmax(dim=1).int()
+        unique_classes = torch.unique(c_pred)
+        n_classes = len(unique_classes)
+        
+        if n_classes == 0:
+            return all_tensors[:target_size], all_labels[:target_size]
+            
+        base_samples_per_class = target_size // n_classes
+        extra_samples = target_size % n_classes
+        
+        selected_indices = []
+        for i, class_label in enumerate(unique_classes):
+            c_val = class_label.item()
+            class_indices = torch.where(c_pred == c_val)[0]
+            
+            target_samples = base_samples_per_class
+            if i < extra_samples:
+                target_samples += 1
+                
+            if len(class_indices) == 0:
+                continue
+                
+            if len(class_indices) >= target_samples:
+                chosen = class_indices[torch.randperm(len(class_indices), device=all_labels.device)[:target_samples]]
+            else:
+                chosen_indices = []
+                while len(chosen_indices) < target_samples:
+                    chosen_indices.extend(class_indices.tolist())
+                chosen = torch.tensor(chosen_indices[:target_samples], dtype=torch.long, device=all_labels.device)
+                
+            selected_indices.append(chosen)
+            
+        if not selected_indices:
+            return all_tensors[:target_size], all_labels[:target_size]
+            
+        final_indices = torch.cat(selected_indices)
+        shuffled_order = torch.randperm(len(final_indices), device=all_labels.device)
+        final_indices = final_indices[shuffled_order]
+        
+        if len(final_indices) > target_size:
+            final_indices = final_indices[:target_size]
+        elif len(final_indices) < target_size:
+            extra = target_size - len(final_indices)
+            pad_indices = final_indices[torch.randint(0, len(final_indices), (extra,), device=all_labels.device)]
+            final_indices = torch.cat([final_indices, pad_indices])
+            
+        return all_tensors[final_indices], all_labels[final_indices]
+
     def __next__(self):
         """Iterate generative replay, returning a batch of synthetic samples."""
         if self.remaining_iterations <= 0: raise StopIteration
@@ -1828,7 +1905,7 @@ class AEC():
         else:
             generated_classes = gen_result[:, self.hp.input_size:]
         generated_imgs, generated_classes = self.select_confident_samples(generated_imgs, generated_classes, batch_size=self.hp.batch_size*4)
-        generated_imgs, generated_classes = self.create_balanced_minibatch_no_replacement_v2(generated_imgs, generated_classes, target_size=self.hp.batch_size)
+        generated_imgs, generated_classes = self.create_balanced_minibatch_with_replacement(generated_imgs, generated_classes, target_size=self.hp.batch_size)
         self.remaining_iterations -= self.hp.batch_size
         return generated_imgs, generated_classes
 

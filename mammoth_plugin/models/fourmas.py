@@ -594,6 +594,14 @@ class FourMAS(ContinualModel):
         parser.add_argument('--class_balanced_replay', action='store_true',
                             help='Ensure synthetic sample class balancing is conducted during confidence selection.')
 
+        # VAE stability / mode collapse prevention
+        parser.add_argument('--free_bits', type=float, default=2.0,
+                            help='Free bits threshold for KL divergence per dimension.')
+        parser.add_argument('--max_beta', type=float, default=20.0,
+                            help='Maximum beta value for VAE KL loss weight.')
+        parser.add_argument('--beta_gamma', type=float, default=0.95,
+                            help='Beta schedule growth rate parameter (gamma).')
+
         parser.set_defaults(optimizer='sgd', optim_mom=0.9, optim_wd=0.0005, lr=0.01, n_epochs=5)
 
         return parser
@@ -737,15 +745,16 @@ class FourMAS(ContinualModel):
     #  Loss helpers
     # ======================================================================
 
-    @staticmethod
-    def _free_bits_kl(mu, logvar, free_bits=2.0):
+    def _free_bits_kl(self, mu, logvar):
+        free_bits = getattr(self.args, 'free_bits', 2.0)
         kl_per_dim = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
         kl_per_dim = kl_per_dim.mean(dim=0)
         kl_per_dim = torch.clamp(kl_per_dim, min=free_bits)
         return kl_per_dim.sum()
 
-    @staticmethod
-    def _beta_schedule(epoch, max_beta=20.0, gamma=0.95):
+    def _beta_schedule(self, epoch):
+        max_beta = getattr(self.args, 'max_beta', 20.0)
+        gamma = getattr(self.args, 'beta_gamma', 0.95)
         return max_beta * (1 - gamma ** epoch)
 
     def _vae_loss(self, recon, target, mu, logvar, epoch):
@@ -1108,10 +1117,14 @@ class FourMAS(ContinualModel):
 
             if n_available == 0: continue
 
-            n_take = int(min(n_needed, n_available))
-            rand_perm = torch.randperm(n_available, device=self.device)
-            sampled_local = rand_perm[:n_take]
-            selected_indices.append(available_indices[sampled_local])
+            if n_available >= n_needed:
+                rand_perm = torch.randperm(n_available, device=available_indices.device)
+                sampled_local = rand_perm[:n_needed]
+                selected_indices.append(available_indices[sampled_local])
+            else:
+                # Sample with replacement to guarantee exact minibatch target size
+                sampled_local = torch.randint(0, n_available, (n_needed,), device=available_indices.device)
+                selected_indices.append(available_indices[sampled_local])
 
         if not selected_indices:
             return combined_x[:0], combined_y[:0]
@@ -1121,6 +1134,8 @@ class FourMAS(ContinualModel):
 
     def _prepare_data(self, hemi, x_raw, y_raw, use_grad=False):
         """Prepare x and y for VAE training (extract features if needed)."""
+        x_raw = x_raw.to(self.device)
+        y_raw = y_raw.to(self.device)
         if hasattr(hemi, 'get_features'):
             if use_grad:
                 x = hemi.get_features(x_raw)
@@ -1139,13 +1154,26 @@ class FourMAS(ContinualModel):
         
     def _prepare_data_batched(self, hemi, x_raw, y_raw, batch_size=128):
         """Process large inputs in batches to prevent OOM."""
-        all_x, all_y = [], []
-        for i in range(0, x_raw.size(0), batch_size):
-            end_idx = min(i + batch_size, x_raw.size(0))
-            bx, by = self._prepare_data(hemi, x_raw[i:end_idx], y_raw[i:end_idx], use_grad=False)
-            all_x.append(bx)
-            all_y.append(by)
-        return torch.cat(all_x, dim=0), torch.cat(all_y, dim=0)
+        if not hasattr(hemi, 'get_features'):
+            return self._prepare_data(hemi, x_raw, y_raw, use_grad=False)
+            
+        x_raw = x_raw.to(self.device)
+        y_raw = y_raw.to(self.device)
+        n_samples = x_raw.size(0)
+        features_list = []
+        
+        with torch.no_grad():
+            for i in range(0, n_samples, batch_size):
+                batch_x = x_raw[i:min(i + batch_size, n_samples)]
+                features_list.append(hemi.get_features(batch_x))
+                
+        features = torch.cat(features_list, dim=0)
+        if y_raw.dim() == 1:
+            y = F.one_hot(y_raw, self.num_classes).float()
+        else:
+            y = y_raw
+            
+        return features, y
 
 
     # ======================================================================
@@ -1154,9 +1182,6 @@ class FourMAS(ContinualModel):
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None):
         x = inputs.view(inputs.size(0), -1).to(self.device)
-
-
-
         y = labels.to(self.device)
         y_onehot = F.one_hot(y, self.num_classes).float()
         ep = epoch if epoch is not None else 0
@@ -1183,15 +1208,16 @@ class FourMAS(ContinualModel):
             
             # --- LR Warmup Logic ---
             current_lr = opt.param_groups[0]['lr']
-            if self.current_task == 0 and epoch < self.args.warmup_epochs:
-                warmup_factor = (epoch + 1) / self.args.warmup_epochs
+            warmup_eps = getattr(self.args, "warmup_epochs", 0)
+            if self.current_task == 0 and warmup_eps > 0 and ep < warmup_eps:
+                warmup_factor = (ep + 1) / warmup_eps
                 base_lr = self.args.lr if hemi == self.net_left else (self.args.lr_right if self.args.lr_right is not None else self.args.lr)
                 for param_group in opt.param_groups:
                     param_group['lr'] = base_lr * warmup_factor
             # -----------------------
 
             # Retrieve STM for anchoring (if available)
-            awake_x, awake_y = [inputs], [labels]
+            awake_x, awake_y = [inputs.to(self.device)], [labels.to(self.device)]
             buf_indexes = None
             if not own_buf.is_empty():
                 n_stm_awake = min(inputs.size(0), len(own_buf))
@@ -1204,8 +1230,8 @@ class FourMAS(ContinualModel):
                     buf_data_awake = own_buf.get_data(n_stm_awake)
                     buf_x_awake = buf_data_awake[0]
                     buf_y_awake = buf_data_awake[1]
-                awake_x.append(buf_x_awake)
-                awake_y.append(buf_y_awake)
+                awake_x.append(buf_x_awake.to(self.device))
+                awake_y.append(buf_y_awake.to(self.device))
             
             # Combine current + buffer
             awake_inputs = torch.cat(awake_x, dim=0)

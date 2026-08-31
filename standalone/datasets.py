@@ -97,7 +97,7 @@ class FixedLengthDataset(Dataset):
         return self.dataset[idx % self.orig_length]
     
 
-def create_dataloader(classes, dataset, batch_size=64, max_samples_per_class=0, train=True, shuffle=True, num_workers=2, preloaded_dataset=None, data_path="./data"):
+def create_dataloader(classes, dataset, batch_size=64, max_samples_per_class=0, train=True, shuffle=True, num_workers=4, preloaded_dataset=None, data_path="./data"):
     """Generate a dataloader containing a subset of dataset classes."""
     transform = transforms.Compose([transforms.ToTensor()])
 
