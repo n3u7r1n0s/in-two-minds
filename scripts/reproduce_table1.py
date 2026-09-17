@@ -58,7 +58,7 @@ TABLE1_BENCHMARKS = {
         "params": "145M",
         "reference": {"acc": "98.30 ± 0.04", "forg": "1.2", "bwt": "-1.2", "fwt": "91.5 (-5.7)", "drift": "1.0"},
         "runner": "4mas",
-        "flags": ["--dataset", "mnist", "--modelsize", "13", "--latentsize", "16", "--stmsize", "50", "--epochs", "10", "--max_epochs", "60", "--sleep_epochs", "2"]
+        "flags": ["--dataset", "mnist", "--modelsize", "13", "--latentsize", "16", "--stmsize", "50", "--epochs", "10", "--max_epochs", "60", "--sleep_epochs", "2", "--no_checkpoints"]
     },
     ("mnist", "bir"): {
         "dataset_display": "Split-MNIST",
@@ -132,7 +132,7 @@ TABLE1_BENCHMARKS = {
         "params": "145M",
         "reference": {"acc": "84.9 ± 0.3", "forg": "10.6", "bwt": "-10.6", "fwt": "96.5 (+12.0)", "drift": "1.0"},
         "runner": "4mas",
-        "flags": ["--dataset", "fmnist", "--modelsize", "13", "--latentsize", "16", "--stmsize", "50", "--epochs", "10", "--max_epochs", "60", "--sleep_epochs", "2"]
+        "flags": ["--dataset", "fmnist", "--modelsize", "13", "--latentsize", "16", "--stmsize", "50", "--epochs", "10", "--max_epochs", "60", "--sleep_epochs", "2", "--no_checkpoints"]
     },
     ("fmnist", "bir"): {
         "dataset_display": "Split-Fashion-MNIST",
@@ -315,6 +315,8 @@ def build_command(entry_key, seed, smoke=False, results_dir=None):
                 elif cmd[i] == "--max_epochs": cmd[i+1] = "1"
                 elif cmd[i] == "--sleep_epochs": cmd[i+1] = "1"
             cmd.extend(["--epoch_length", "50", "--maxsamplesperclass", "20"])
+            if "--no_checkpoints" not in cmd:
+                cmd.append("--no_checkpoints")
 
         if results_dir:
             cmd.extend(["--results-path", str(results_dir)])
