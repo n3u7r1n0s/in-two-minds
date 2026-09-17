@@ -267,6 +267,37 @@ if __name__ == "__main__":
         help="Path to results directory (default: ./results)"
     )
     parser.add_argument(
+        "--resnet-path",
+        "--resnet_path",
+        type=str,
+        default=None,
+        dest="resnet_path",
+        help="Path to custom pretrained ResNet weights (default: None)"
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=2e-4,
+        help="Learning rate for awake phase (default: 2e-4)"
+    )
+    parser.add_argument(
+        "--model_type",
+        type=str,
+        default="auto",
+        help="VAE model type: 'auto', 'resnet18', 'resnet34', 'resnet50', 'mlp', 'custom_cnn', 'diffusion', 'latent_diffusion', 'integrated_diffusion', 'unified_diffusion', 'dinov2_featuregen', 'simclr_featuregen', 'resnet50_featuregen', 'class_informed_resnet' (default: auto)."
+    )
+    parser.add_argument(
+        "--feature_layer",
+        type=int,
+        default=2,
+        help="Feature tap layer for resnet_featuregen and resnet50_featuregen (default: 2)"
+    )
+    parser.add_argument(
+        "--pretrained",
+        action="store_true",
+        help="Use ImageNet pretrained weights for ResNet backbone"
+    )
+    parser.add_argument(
         "--max_epochs",
         type=int,
         default=0,
