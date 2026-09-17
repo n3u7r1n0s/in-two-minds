@@ -8,10 +8,9 @@ This repository contains the official implementation of **4MAS (4-Module Awake/S
 
 ## Repository Structure
 
-The repository is organised into two distinct implementations:
-
 * **`standalone/`**: A self-contained implementation runnable directly with standard PyTorch. Ideal for inspection of the core dual-hemisphere awake/sleep loop, quick prototyping, and debugging.
 * **`mammoth_plugin/`**: An integration plugin designed to run within the **MAMMOTH** continual learning framework, allowing direct comparison against standard baselines (such as EWC, SI, LwF, GR, and B-IR) under identical benchmarking pipelines.
+* **`baselines/`**: Modified and capacity-scaled comparative baselines used in the paper, including **Brain-Inspired Replay (B-IR)** (van de Ven et al., *Nat Commun* 2020) with numerical stability fixes and unified continual learning metrics.
 
 ---
 
@@ -102,6 +101,34 @@ python main.py \
     --dataset seq-cifar100 \
     --buffer_size 2000 \
     --model_config default
+```
+
+---
+ 
+## Baselines & Capacity-Matched Benchmarks
+
+To enable rigorous, parameter-matched empirical comparisons against existing continual learning algorithms, the repository vendors modified baseline implementations in `baselines/`.
+
+### Brain-Inspired Replay (B-IR)
+
+Located in [`baselines/brain-inspired-replay/`](baselines/brain-inspired-replay/).
+
+This is a minimally modified version of the original PyTorch implementation by van de Ven et al. (*Nature Communications* 2020) supporting:
+* Capacity scaling to 35M, 70M, and 140M parameters matching the 4MAS parameter budgets.
+* Numerical stability fixes (BCE loss clamping and gradient clipping) preventing divergence during large-scale generative replay.
+* Unified continual learning metrics ($\text{FWT}_{\text{probe}}$, $\text{FWT}^{(1\text{-ep})}$, $\text{BWT}$, and plasticity drops).
+
+See [`baselines/brain-inspired-replay/MODIFICATIONS.md`](baselines/brain-inspired-replay/MODIFICATIONS.md) for full provenance, diffs, and scaling details.
+
+#### Quick execution:
+```bash
+cd baselines/brain-inspired-replay
+
+# Run 35M capacity baseline (Split-CIFAR-100 Class-IL)
+python run_scaled_bir.py --scale 35M --seed 12
+
+# Run 140M capacity baseline
+python run_scaled_bir.py --scale 140M --seed 12
 ```
 
 ---

@@ -205,3 +205,13 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Baselines artifacts, model checkpoints, results, and logs
+baselines/**/store/datasets/
+baselines/**/store/models/
+baselines/**/store/plots/
+baselines/**/store/results/
+baselines/**/store/results_archive_old/
+baselines/**/*.log
+baselines/**/*.out
+baselines/**/*.err
