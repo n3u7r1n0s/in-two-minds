@@ -217,82 +217,7 @@ if __name__ == "__main__":
         default=10000,
         help="Number of samples per epoch (default: 10000)"
     )
-    parser.add_argument(
-        "--classifier_hidden",
-        type=int,
-        default=1024,
-        help="Classifier hidden dimension (default: 1024)"
-    )
-    parser.add_argument(
-        "--classifier_hidden_left",
-        type=int,
-        default=None,
-        help="Left hemisphere classifier hidden dimension"
-    )
-    parser.add_argument(
-        "--classifier_hidden_right",
-        type=int,
-        default=None,
-        help="Right hemisphere classifier hidden dimension"
-    )
-    parser.add_argument(
-        "--classifier_blocks",
-        type=int,
-        default=4,
-        help="Number of residual classifier blocks (default: 4)"
-    )
-    parser.add_argument(
-        "--classifier_blocks_left",
-        type=int,
-        default=None,
-        help="Left hemisphere residual classifier blocks"
-    )
-    parser.add_argument(
-        "--classifier_blocks_right",
-        type=int,
-        default=None,
-        help="Right hemisphere residual classifier blocks"
-    )
-    parser.add_argument(
-        "--epochs_left",
-        type=int,
-        default=None,
-        help="Left hemisphere task epochs"
-    )
-    parser.add_argument(
-        "--epochs_right",
-        type=int,
-        default=None,
-        help="Right hemisphere task epochs"
-    )
-    
-    parser.add_argument(
-        "--sleep_epochs",
-        type=int,
-        default=2,
-        help="Number of sleep epochs (default: 2, 0 to turn off sleep mode)"
-    )
-    
-    parser.add_argument(
-        "--max_epochs",
-        type=int,
-        default=0,
-        help="Maximum number of epochs regardless of class count (default: 0 = no limit)"
-    )
-    
-    parser.add_argument(
-        "--max_epochs_left",
-        type=int,
-        default=None,
-        help="Maximum number of epochs for Left Hemisphere (default: None = use max_epochs)"
-    )
-    
-    parser.add_argument(
-        "--max_epochs_right",
-        type=int,
-        default=None,
-        help="Maximum number of epochs for Right Hemisphere (default: None = use max_epochs)"
-    )
+
     
     parser.add_argument(
         "--static_epochs",
@@ -340,8 +265,6 @@ if __name__ == "__main__":
         type=str,
         default="./results",
         help="Path to results directory (default: ./results)"
-    )
-        help="Disable automatic epoch scaling by number of accumulated classes"
     )
     parser.add_argument(
         "--max_epochs",
@@ -537,12 +460,6 @@ if __name__ == "__main__":
         help="Out-of-distribution dataset for warm-start backbone pre-training (default: none)"
     )
     parser.add_argument(
-        "--sector_weight",
-        type=float,
-        default=0.0,
-        help="Angular sector loss weight for latent space separation (default: 0.0)"
-    )
-    parser.add_argument(
         "--cfg_scale",
         type=float,
         default=1.5,
@@ -560,37 +477,10 @@ if __name__ == "__main__":
         help="Disable log-normal time weighting in diffusion training"
     )
     parser.add_argument(
-        "--maxsamplesperclass",
-        type=int,
-        default=0,
-        help="Subsample dataset to at most N samples per class (0 = full dataset)"
-    )
-    parser.add_argument(
-        "--joint",
-        action="store_true",
-        help="Run offline joint training on all tasks simultaneously as upper baseline"
-    )
-    parser.add_argument(
-        "--joint_tasks",
-        action="store_true",
-        help="Run cumulative joint training on increasing task subsets"
-    )
-    parser.add_argument(
-        "--resume",
-        action="store_true",
-        help="Resume execution from latest saved checkpoint in checkpoint_path"
-    )
-    parser.add_argument(
         "--seed",
         type=int,
         default=None,
         help="Random seed for reproducibility"
-    )
-    parser.add_argument(
-        "--results_path",
-        type=str,
-        default="./results",
-        help="Directory to save output metrics and accuracy CSVs (default: ./results)"
     )
     parser.add_argument(
         "--checkpoint_path",

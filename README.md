@@ -133,6 +133,61 @@ python run_scaled_bir.py --scale 140M --seed 12
 
 ---
 
+## Reproducing Manuscript Results (Table 1)
+
+We provide a unified reproduction script, [`reproduce_table1.py`](reproduce_table1.py), that automates running benchmarks and evaluating 4MAS across all 26 Class-IL configurations from **Table 1** of the manuscript:
+* **Split-MNIST**: Joint (145M), 4MAS (145M), B-IR (5M), GR (186M), LwF (1.9M), EWC (1.9M), oEWC (1.9M), SI (1.9M), Fine-Tuning (1.9M)
+* **Split-Fashion-MNIST**: Joint (78M), 4MAS (145M), B-IR (11M), GR (11M), LwF (1.2M), EWC (1.2M), oEWC (1.2M), SI (1.2M), Fine-Tuning (1.2M)
+* **Split-CIFAR-100**: Joint (35M), 4MAS (140M), B-IR (140M), LwF (11M), SI (11M), GR (11M), Fine-Tuning (11M), EWC (11M)
+
+### View Manuscript Reference Table
+
+Display the full manuscript Table 1 with reference parameters and metrics:
+```bash
+python reproduce_table1.py --manuscript-table
+```
+
+### Inspect Commands (Dry Run)
+
+Inspect exact CLI invocations and parameters without executing training:
+```bash
+# Split-MNIST baselines & 4MAS
+python reproduce_table1.py --dataset mnist --dry-run
+
+# Split-CIFAR-100 baselines & 4MAS
+python reproduce_table1.py --dataset cifar100 --dry-run
+```
+
+### Fast Smoke Testing
+
+Verify end-to-end execution of a benchmark in seconds (minimal iterations/epochs):
+```bash
+# Smoke test 4MAS on Split-MNIST
+python reproduce_table1.py --dataset mnist --method 4mas --smoke
+
+# Smoke test B-IR on Split-MNIST
+python reproduce_table1.py --dataset mnist --method bir --smoke
+```
+
+### Full Benchmark Execution
+
+```bash
+# Run 4MAS on Split-MNIST (single seed)
+python reproduce_table1.py --dataset mnist --method 4mas --seed 1
+
+# Run all Split-MNIST baselines across 5 seeds
+python reproduce_table1.py --dataset mnist --seeds 1,2,3,4,5
+
+# Run 140M capacity Split-CIFAR-100 experiments
+python reproduce_table1.py --dataset cifar100 --method 4mas --seed 1
+python reproduce_table1.py --dataset cifar100 --method bir --seed 1
+
+# Compare measured metrics against Table 1 reference values
+python reproduce_table1.py --report-only
+```
+
+---
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
